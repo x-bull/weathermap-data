@@ -138,23 +138,46 @@ def sat_load(key: str):
         missing = m
 
     # Brightness-temperature index 0..255, higher = colder. Thin/low cloud ~110-140,
-    # deep convective tops > 210.  Map to cloud opacity.
-    a = np.clip((data - 108.0) / (205.0 - 108.0), 0, 1) ** 0.85
+    # deep convective tops > 210.
+    # Local contrast: an overcast deck has small differences in cloud-top temperature; amplifying them
+    # against a ~25 px neighbourhood shows waves, edges and thicker parts instead of a flat white veil.
+    filled = np.where(missing, 0, data)
+    enh = data + 1.4 * (data - box_blur(filled, 12))
+    a = np.clip((enh - 108.0) / (205.0 - 108.0), 0, 1) ** 0.85
     a[missing] = 0
-    return (a * 235).astype(np.float32), west, dlon, y_top, dy
+    # Shading: low, warm cloud grey, high cold tops bright white (gives depth on a dark map).
+    shade = 0.58 + 0.42 * np.clip((enh - 118.0) / (200.0 - 118.0), 0, 1)
+    return (a * 235).astype(np.float32), (shade * 255).astype(np.float32), west, dlon, y_top, dy
+
+
+def box_blur(img: np.ndarray, r: int) -> np.ndarray:
+    """Separable box blur with radius r (cumulative sums, edges clamped)."""
+    def blur1(x, axis):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r + 1, r)
+        c = np.cumsum(np.pad(x, pad, mode="edge"), axis=axis, dtype=np.float64)
+        n = x.shape[axis]
+        hi = np.take(c, np.arange(2 * r + 1, 2 * r + 1 + n), axis=axis)
+        lo = np.take(c, np.arange(0, n), axis=axis)
+        return ((hi - lo) / (2 * r + 1)).astype(np.float32)
+    return blur1(blur1(img, 0), 1)
 
 
 def sat_chunks(grid, stamp: str, out: Path, hd: bool) -> list[dict]:
     """hd=True: full resolution in 4x2 chunks; otherwise 2x2-averaged half resolution in 2x1 chunks.
     Every chunk stays below 2048 px so it fits the texture limit of any phone GPU."""
-    alpha, west, dlon, y_top, dy = grid
+    alpha, shade, west, dlon, y_top, dy = grid
     if not hd:
-        h0, w0 = alpha.shape
-        alpha = np.pad(alpha, ((0, h0 % 2), (0, w0 % 2)), mode="edge")
-        alpha = alpha.reshape(alpha.shape[0] // 2, 2, alpha.shape[1] // 2, 2).mean(axis=(1, 3))
+        def half(x):
+            h0, w0 = x.shape
+            x = np.pad(x, ((0, h0 % 2), (0, w0 % 2)), mode="edge")
+            return x.reshape(x.shape[0] // 2, 2, x.shape[1] // 2, 2).mean(axis=(1, 3))
+        alpha = half(alpha)
+        shade = half(shade)
         dlon *= 2
         dy *= 2
     alpha = alpha.astype(np.uint8)
+    shade = shade.astype(np.uint8)
     h, w = alpha.shape
     y_edges = y_top + dy * np.arange(h + 1)
     chunks = []
@@ -167,7 +190,7 @@ def sat_chunks(grid, stamp: str, out: Path, hd: bool) -> list[dict]:
             y0, y1 = r * rh, min(h, (r + 1) * rh)
             al = alpha[y0:y1, x0:x1]
             rgba = np.empty(al.shape + (4,), np.uint8)
-            rgba[..., :3] = 255
+            rgba[..., :3] = shade[y0:y1, x0:x1, None]
             rgba[..., 3] = al
             name = f"sat/{stamp}_{suffix}{c}{r}.webp"
             size = save_webp(Image.fromarray(rgba, "RGBA"), out / name, quality=70 if hd else 65)
