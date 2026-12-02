@@ -18,5 +18,5 @@ python build.py --out ../out                 # build only
 python build.py --out ../out --upload        # build + FTP upload
 ```
 
-Upload settings come from the environment: `FTP_HOST`, `FTP_USER`, `FTP_PASS`, `FTP_DIR`.
-On GitHub they are repository secrets used by [`.github/workflows/weather-data.yml`](.github/workflows/weather-data.yml).
+Upload settings come from the environment: `FTP_HOST`, `FTP_USER`, `FTP_PASS`, `FTP_DIR` (data root on the FTP account).
+On GitHub the first three are repository secrets used by [`.github/workflows/weather-data.yml`](.github/workflows/weather-data.yml).
