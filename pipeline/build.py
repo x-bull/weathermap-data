@@ -16,7 +16,7 @@ Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
   model/<run>/<step>_precip.webp           precipitation rate colour scale (rain blue-green, snow cyan-violet)
   model/<run>/<step>_snow.webp             snow depth on the ground (cm)
   model/<run>/<step>_temp.webp             2 m temperature colour scale
-  model/<run>/<step>_wind.webp             lossless u/v grid, 0.5 deg lat/lon (R=u, G=v)
+  model/<run>/<step>_wind.webp             lossless grid, 0.5 deg lat/lon (R=u, G=v, B=2 m temperature)
 
 Images are Web-Mercator overlays: the app places each one with its "bounds"
 [west, south, east, north] as a MapLibre image source.
@@ -315,6 +315,9 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
         enc = np.zeros(u.shape + (3,), np.uint8)
         enc[..., 0] = np.clip(np.round((u + 40) / 80 * 255), 0, 255)
         enc[..., 1] = np.clip(np.round((v + 40) / 80 * 255), 0, 255)
+        # B: 2 m temperature, 0.5 degC steps from -60 degC (for temperature numbers on the map)
+        t2 = f[("2t", s)][::2, ::2] - 273.15
+        enc[..., 2] = np.clip(np.round((t2 + 60) * 2), 0, 255)
         save_webp(Image.fromarray(enc, "RGB"), out / f"{base}_wind.webp", lossless=True)
 
         frames.append({
@@ -483,7 +486,8 @@ def main():
                 "run": run.strftime("%Y%m%d%H"),
                 "source": "ECMWF IFS 0.25°",
                 "bounds": [-180.125, -MERC_MAX_LAT, 179.875, MERC_MAX_LAT],
-                "wind_grid": {"w": 720, "h": 361, "lon0": -180.0, "lat0": 90.0, "step": 0.5, "min": -40, "max": 40},
+                "wind_grid": {"w": 720, "h": 361, "lon0": -180.0, "lat0": 90.0, "step": 0.5, "min": -40, "max": 40,
+                              "temp_min": -60, "temp_step": 0.5},
                 "frames": frames,
             }
 
