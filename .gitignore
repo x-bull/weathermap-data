@@ -2,3 +2,5 @@ __pycache__/
 out/
 *.grib2
 .venv/
+server/cron/secret.php
+server/cron/dispatch.log

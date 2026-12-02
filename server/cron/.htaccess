@@ -1,0 +1,8 @@
+# Only dispatch.php may be requested; secret.php and the log are never served.
+Options -Indexes
+<FilesMatch ".*">
+    Require all denied
+</FilesMatch>
+<Files "dispatch.php">
+    Require all granted
+</Files>
