@@ -363,10 +363,28 @@ class Ftp:
 
         root = os.environ.get("FTP_DIR", "domains/wedevplay.com/data").strip("/")
         self.base = f"/{root}" if root else ""
+        self._dirs: set[str] = set()
+        self.connect()
+
+    def connect(self):
+        """(Re)open the connection. The host drops idle connections (minutes of processing between uploads)."""
+        import ftplib
+
+        try:
+            self.ftp.close()
+        except Exception:  # noqa: BLE001
+            pass
         self.ftp = ftplib.FTP(os.environ["FTP_HOST"], timeout=120)
         self.ftp.login(os.environ["FTP_USER"], os.environ["FTP_PASS"])
         self.ftp.set_pasv(True)
-        self._dirs: set[str] = set()
+
+    def ensure(self):
+        """Reconnect when the server has closed the idle connection."""
+        try:
+            self.ftp.voidcmd("NOOP")
+        except Exception:  # noqa: BLE001
+            log("ftp reconnect")
+            self.connect()
 
     def read(self, rel: str) -> bytes | None:
         buf = io.BytesIO()
@@ -389,6 +407,18 @@ class Ftp:
             self._dirs.add(path)
 
     def put(self, local: Path, rel: str):
+        for attempt in range(3):
+            try:
+                self._put(local, rel)
+                return
+            except Exception as e:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                log("ftp retry", rel, type(e).__name__)
+                time.sleep(3)
+                self.connect()
+
+    def _put(self, local: Path, rel: str):
         self._mkdirs(os.path.dirname(rel))
         tmp = f"{self.base}/{rel}.part"
         with open(local, "rb") as fh:
@@ -526,6 +556,7 @@ def main():
     log(f"new files: {len(uploads)}, {total / 1e6:.1f} MB")
 
     if ftp:
+        ftp.ensure()  # processing may have taken minutes; the host closes idle connections
         for i, rel in enumerate(uploads, 1):
             ftp.put(out / rel, rel)
             if i % 20 == 0:
