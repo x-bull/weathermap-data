@@ -1,0 +1,486 @@
+"""Weather map data pipeline.
+
+Downloads the newest open weather data, turns it into small map overlay images and
+uploads them (plus manifest.json) to the web host the app reads from.
+
+Sources
+  * Satellite clouds: NOAA GMGSI global geostationary IR mosaic (hourly, ~8 km,
+    Mercator grid), public bucket noaa-gmgsi-pds.  NOAA open data, attribution.
+  * Forecast: ECMWF IFS open data 0.25 deg (CC BY 4.0): 10u/10v wind, 2t temperature,
+    tp precipitation, tcc total cloud cover.
+
+Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
+  manifest.json
+  sat/<YYYYMMDDHH>_<col><row>.webp         white clouds with alpha, Mercator chunks
+  model/<run>/<step>_clouds.webp           forecast cloud cover (white + alpha)
+  model/<run>/<step>_precip.webp           precipitation rate colour scale
+  model/<run>/<step>_temp.webp             2 m temperature colour scale
+  model/<run>/<step>_wind.webp             lossless u/v grid, 0.5 deg lat/lon (R=u, G=v)
+
+Images are Web-Mercator overlays: the app places each one with its "bounds"
+[west, south, east, north] as a MapLibre image source.
+
+Usage
+  python build.py --out ../.cache/out                  # build locally only
+  python build.py --out ../.cache/out --upload         # build + FTP upload
+FTP settings come from env: FTP_HOST, FTP_USER, FTP_PASS, FTP_DIR.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+try:  # Local Windows machines behind HTTPS-scanning antivirus need the OS trust store.
+    import truststore
+
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
+SAT_BUCKET = "https://noaa-gmgsi-pds.s3.amazonaws.com"
+SAT_HOURS = 12
+MODEL_STEPS = list(range(0, 73, 3))
+MERC_MAX_LAT = 85.0511287798066
+UA = "WeatherMapPipeline/1.0 (+https://wedevplay.com)"
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def http_get(url: str, timeout=120) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:  # noqa: BLE001
+            if attempt == 3:
+                raise
+            log("retry", url, e)
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def save_webp(img: Image.Image, path: Path, lossless=False, quality=80) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if lossless:
+        img.save(path, "WEBP", lossless=True, quality=100, method=6)
+    else:
+        img.save(path, "WEBP", quality=quality, alpha_quality=quality, method=6)
+    return path.stat().st_size
+
+
+def merc_y(lat_deg):
+    return np.log(np.tan(np.pi / 4 + np.radians(lat_deg) / 2))
+
+
+def merc_lat(y):
+    return np.degrees(np.arctan(np.sinh(y)))
+
+
+# --------------------------------------------------------------------------- satellite
+
+def sat_list_hours(now: dt.datetime, hours: int) -> list[tuple[str, str]]:
+    """Return [(YYYYMMDDHH, s3 key)] for the newest `hours` available IR mosaics."""
+    found: list[tuple[str, str]] = []
+    t = now.replace(minute=0, second=0, microsecond=0)
+    for back in range(hours + 6):
+        h = t - dt.timedelta(hours=back)
+        prefix = h.strftime("GMGSI_LW/%Y/%m/%d/%H/")
+        xml = http_get(f"{SAT_BUCKET}/?list-type=2&prefix={prefix}").decode()
+        keys = re.findall(r"<Key>([^<]+\.nc)</Key>", xml)
+        if keys:
+            found.append((h.strftime("%Y%m%d%H"), sorted(keys)[-1]))
+        if len(found) >= hours:
+            break
+    return found
+
+
+def sat_load(key: str):
+    """Download one GMGSI IR mosaic and return the cloud-opacity grid and its Mercator geometry."""
+    import h5py
+
+    raw = http_get(f"{SAT_BUCKET}/{key}", timeout=300)
+    with h5py.File(io.BytesIO(raw), "r") as f:
+        data = f["data"][0].astype(np.float32)
+        dqf = f["dqf"][0]
+        lat = f["lat"][:, 0].astype(np.float64)
+        lon = f["lon"][0].astype(np.float64)
+    # Grid: Mercator rows, constant longitude step; column 0 sits at -180.
+    dlon = float(np.median(np.diff(lon[1:])))
+    west = -180.0 - dlon / 2
+    ys = merc_y(lat)
+    dy = float(np.median(np.diff(ys)))  # negative (north -> south)
+    y_top = ys[0] - dy / 2
+
+    missing = (data < 0) | (dqf != 0)
+    # Areas outside satellite coverage near the poles are filled with 255 (white).
+    lat2 = lat[:, None]
+    missing |= (data >= 254.5) & (np.abs(lat2) > 50)
+    for _ in range(4):  # grow the mask a little so the blurred edge of no-data areas disappears
+        m = missing.copy()
+        m[1:] |= missing[:-1]; m[:-1] |= missing[1:]
+        m[:, 1:] |= missing[:, :-1]; m[:, :-1] |= missing[:, 1:]
+        missing = m
+
+    # Brightness-temperature index 0..255, higher = colder. Thin/low cloud ~110-140,
+    # deep convective tops > 210.  Map to cloud opacity.
+    a = np.clip((data - 108.0) / (205.0 - 108.0), 0, 1) ** 0.85
+    a[missing] = 0
+    return (a * 235).astype(np.float32), west, dlon, y_top, dy
+
+
+def sat_chunks(grid, stamp: str, out: Path, hd: bool) -> list[dict]:
+    """hd=True: full resolution in 4x2 chunks; otherwise 2x2-averaged half resolution in 2x1 chunks.
+    Every chunk stays below 2048 px so it fits the texture limit of any phone GPU."""
+    alpha, west, dlon, y_top, dy = grid
+    if not hd:
+        h0, w0 = alpha.shape
+        alpha = np.pad(alpha, ((0, h0 % 2), (0, w0 % 2)), mode="edge")
+        alpha = alpha.reshape(alpha.shape[0] // 2, 2, alpha.shape[1] // 2, 2).mean(axis=(1, 3))
+        dlon *= 2
+        dy *= 2
+    alpha = alpha.astype(np.uint8)
+    h, w = alpha.shape
+    y_edges = y_top + dy * np.arange(h + 1)
+    chunks = []
+    cols, rows = (4, 2) if hd else (2, 1)
+    suffix = "hd" if hd else "sd"
+    cw, rh = math.ceil(w / cols), math.ceil(h / rows)
+    for r in range(rows):
+        for c in range(cols):
+            x0, x1 = c * cw, min(w, (c + 1) * cw)
+            y0, y1 = r * rh, min(h, (r + 1) * rh)
+            al = alpha[y0:y1, x0:x1]
+            rgba = np.empty(al.shape + (4,), np.uint8)
+            rgba[..., :3] = 255
+            rgba[..., 3] = al
+            name = f"sat/{stamp}_{suffix}{c}{r}.webp"
+            size = save_webp(Image.fromarray(rgba, "RGBA"), out / name, quality=70 if hd else 65)
+            chunks.append({
+                "url": name,
+                "bounds": [
+                    round(west + x0 * dlon, 5),
+                    round(float(merc_lat(y_edges[y1])), 5),
+                    round(west + x1 * dlon, 5),
+                    round(float(merc_lat(y_edges[y0])), 5),
+                ],
+                "bytes": size,
+            })
+    return chunks
+
+
+# --------------------------------------------------------------------------- model
+
+def model_download(target: Path) -> dt.datetime:
+    from ecmwf.opendata import Client
+
+    client = Client(source="ecmwf", model="ifs", resol="0p25")
+    res = client.retrieve(type="fc", step=MODEL_STEPS, param=["10u", "10v", "2t", "tp", "tcc"],
+                          target=str(target))
+    return res.datetime
+
+
+def model_read(path: Path) -> dict[tuple[str, int], np.ndarray]:
+    import eccodes
+
+    fields = {}
+    with open(path, "rb") as f:
+        while (g := eccodes.codes_grib_new_from_file(f)) is not None:
+            try:
+                ni, nj = eccodes.codes_get(g, "Ni"), eccodes.codes_get(g, "Nj")
+                vals = eccodes.codes_get_values(g).reshape(nj, ni)
+                fields[(eccodes.codes_get(g, "shortName"), int(eccodes.codes_get(g, "step")))] = vals
+            finally:
+                eccodes.codes_release(g)
+    return fields
+
+
+_ROW_CACHE: dict = {}
+
+
+def to_mercator(field: np.ndarray) -> np.ndarray:
+    """0.25 deg lat/lon grid (90..-90, -180..179.75) -> square Mercator grid (rows only)."""
+    nj, ni = field.shape
+    key = (nj, ni)
+    if key not in _ROW_CACHE:
+        hh = ni  # square output
+        y = np.pi * (1 - 2 * (np.arange(hh) + 0.5) / hh)
+        lat = merc_lat(y)
+        r = (90.0 - lat) / (180.0 / (nj - 1))
+        r0 = np.clip(np.floor(r).astype(int), 0, nj - 2)
+        _ROW_CACHE[key] = (r0, (r - r0)[:, None])
+    r0, fr = _ROW_CACHE[key]
+    return field[r0] * (1 - fr) + field[r0 + 1] * fr
+
+
+def colorize(values: np.ndarray, stops: list[tuple[float, tuple[int, int, int, int]]]) -> np.ndarray:
+    xs = np.array([s[0] for s in stops])
+    cs = np.array([s[1] for s in stops], dtype=np.float32)
+    out = np.empty(values.shape + (4,), np.uint8)
+    for ch in range(4):
+        out[..., ch] = np.interp(values, xs, cs[:, ch]).astype(np.uint8)
+    return out
+
+
+PRECIP_STOPS = [  # mm/h
+    (0.0, (110, 170, 255, 0)), (0.08, (110, 170, 255, 0)), (0.15, (110, 170, 255, 120)),
+    (0.5, (60, 120, 245, 190)), (1.0, (30, 170, 90, 215)), (2.5, (240, 220, 40, 230)),
+    (5.0, (250, 140, 20, 240)), (10.0, (225, 30, 30, 245)), (25.0, (200, 40, 200, 250)),
+]
+TEMP_STOPS = [  # deg C
+    (-45, (90, 30, 120, 255)), (-30, (120, 70, 200, 255)), (-18, (60, 90, 220, 255)),
+    (-8, (60, 160, 230, 255)), (0, (130, 220, 235, 255)), (6, (110, 200, 140, 255)),
+    (14, (170, 215, 90, 255)), (21, (245, 215, 70, 255)), (28, (245, 140, 50, 255)),
+    (35, (220, 50, 40, 255)), (45, (130, 20, 40, 255)),
+]
+
+
+def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
+    f = model_read(grib)
+    rid = run.strftime("%Y%m%d%H")
+    frames = []
+    for s in MODEL_STEPS:
+        if ("10u", s) not in f:
+            continue
+        base = f"model/{rid}/{s:03d}"
+        # precipitation rate over the 3 h ending at this step (step 0 uses 0-3 h)
+        if s == 0:
+            pr = f.get(("tp", 3), f[("tp", 0)]) * 1000 / 3
+        else:
+            prev = max(0, s - 3)
+            pr = (f[("tp", s)] - f[("tp", prev)]) * 1000 / (s - prev)
+        pr = np.clip(pr, 0, None)
+        save_webp(Image.fromarray(colorize(to_mercator(pr), PRECIP_STOPS), "RGBA"), out / f"{base}_precip.webp", quality=72)
+
+        t = to_mercator(f[("2t", s)] - 273.15)
+        save_webp(Image.fromarray(colorize(t, TEMP_STOPS)[..., :3], "RGB").resize((720, 720), Image.BILINEAR),
+                  out / f"{base}_temp.webp", quality=75)
+
+        cc = np.clip(to_mercator(f[("tcc", s)]), 0, 1)
+        rgba = np.empty(cc.shape + (4,), np.uint8)
+        rgba[..., :3] = 255
+        rgba[..., 3] = (np.clip((cc - 0.08) / 0.92, 0, 1) ** 1.2 * 215).astype(np.uint8)
+        save_webp(Image.fromarray(rgba, "RGBA").resize((1024, 1024), Image.BILINEAR), out / f"{base}_clouds.webp", quality=62)
+
+        u = f[("10u", s)][::2, ::2]
+        v = f[("10v", s)][::2, ::2]
+        enc = np.zeros(u.shape + (3,), np.uint8)
+        enc[..., 0] = np.clip(np.round((u + 40) / 80 * 255), 0, 255)
+        enc[..., 1] = np.clip(np.round((v + 40) / 80 * 255), 0, 255)
+        save_webp(Image.fromarray(enc, "RGB"), out / f"{base}_wind.webp", lossless=True)
+
+        frames.append({
+            "time": (run + dt.timedelta(hours=s)).strftime("%Y-%m-%dT%H:%MZ"),
+            "step": s,
+            "clouds": f"{base}_clouds.webp",
+            "precip": f"{base}_precip.webp",
+            "temp": f"{base}_temp.webp",
+            "wind": f"{base}_wind.webp",
+        })
+    return frames
+
+
+# --------------------------------------------------------------------------- upload
+
+class Ftp:
+    def __init__(self):
+        import ftplib
+
+        root = os.environ.get("FTP_DIR", "domains/wedevplay.com/data").strip("/")
+        self.base = f"/{root}" if root else ""
+        self.ftp = ftplib.FTP(os.environ["FTP_HOST"], timeout=120)
+        self.ftp.login(os.environ["FTP_USER"], os.environ["FTP_PASS"])
+        self.ftp.set_pasv(True)
+        self._dirs: set[str] = set()
+
+    def read(self, rel: str) -> bytes | None:
+        buf = io.BytesIO()
+        try:
+            self.ftp.retrbinary(f"RETR {self.base}/{rel}", buf.write)
+            return buf.getvalue()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _mkdirs(self, rel_dir: str):
+        path = self.base
+        for part in [p for p in rel_dir.split("/") if p]:
+            path += "/" + part
+            if path in self._dirs:
+                continue
+            try:
+                self.ftp.mkd(path)
+            except Exception:  # noqa: BLE001  (exists)
+                pass
+            self._dirs.add(path)
+
+    def put(self, local: Path, rel: str):
+        self._mkdirs(os.path.dirname(rel))
+        tmp = f"{self.base}/{rel}.part"
+        with open(local, "rb") as fh:
+            self.ftp.storbinary(f"STOR {tmp}", fh)
+        try:
+            self.ftp.delete(f"{self.base}/{rel}")
+        except Exception:  # noqa: BLE001
+            pass
+        self.ftp.rename(tmp, f"{self.base}/{rel}")
+
+    def listdir(self, rel: str) -> list[str]:
+        try:
+            return [os.path.basename(n) for n in self.ftp.nlst(f"{self.base}/{rel}")]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def rmtree(self, rel: str):
+        p = f"{self.base}/{rel}"
+        for n in self.listdir(rel):
+            if n in (".", ".."):
+                continue
+            try:
+                self.ftp.delete(f"{p}/{n}")
+            except Exception:  # noqa: BLE001
+                self.rmtree(f"{rel}/{n}")
+        try:
+            self.ftp.rmd(p)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def delete(self, rel: str):
+        try:
+            self.ftp.delete(f"{self.base}/{rel}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self):
+        try:
+            self.ftp.quit()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--upload", action="store_true")
+    ap.add_argument("--skip-model", action="store_true")
+    ap.add_argument("--skip-sat", action="store_true")
+    ap.add_argument("--full", action="store_true", help="ignore the existing manifest and rebuild/upload everything")
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+    ftp = Ftp() if args.upload else None
+    old = {}
+    raw = ftp.read("manifest.json") if ftp else None
+    if raw is None and not ftp and (out / "manifest.json").exists():
+        raw = (out / "manifest.json").read_bytes()
+    if raw and not args.full:
+        old = json.loads(raw)
+
+    uploads: list[str] = []
+
+    # satellite ------------------------------------------------------------
+    sat_old = {f["id"]: f for f in old.get("sat", [])}
+    sat_frames = []
+    if not args.skip_sat:
+        avail = sat_list_hours(now, SAT_HOURS)
+        newest = max(s for s, _ in avail)
+        for stamp, key in avail:
+            prev = sat_old.get(stamp)
+            want_hd = stamp == newest
+            if prev and (not want_hd or prev.get("hd")):
+                fr = dict(prev)
+                if not want_hd:
+                    fr.pop("hd", None)
+                sat_frames.append(fr)
+                continue
+            log("satellite", stamp, "(hd)" if want_hd else "")
+            grid = sat_load(key)
+            fr = dict(prev) if prev else {
+                "id": stamp,
+                "time": dt.datetime.strptime(stamp, "%Y%m%d%H").strftime("%Y-%m-%dT%H:%MZ"),
+                "chunks": sat_chunks(grid, stamp, out, hd=False),
+            }
+            if not prev:
+                uploads.extend(c["url"] for c in fr["chunks"])
+            if want_hd:
+                fr["hd"] = sat_chunks(grid, stamp, out, hd=True)
+                uploads.extend(c["url"] for c in fr["hd"])
+            sat_frames.append(fr)
+        sat_frames.sort(key=lambda x: x["id"])
+    else:
+        sat_frames = list(sat_old.values())
+
+    # model ----------------------------------------------------------------
+    model = old.get("model")
+    if not args.skip_model:
+        grib = out.parent / "ecmwf.grib2"
+        from ecmwf.opendata import Client
+
+        latest = Client(source="ecmwf", model="ifs", resol="0p25").latest(type="fc", step=MODEL_STEPS[-1], param="10u")
+        rid = latest.strftime("%Y%m%d%H")
+        if model and model.get("run") == rid:
+            log("model run unchanged", rid)
+        else:
+            log("model run", rid, "download")
+            run = model_download(grib)
+            frames = model_process(grib, run, out)
+            for fr in frames:
+                uploads += [fr["clouds"], fr["precip"], fr["temp"], fr["wind"]]
+            model = {
+                "run": run.strftime("%Y%m%d%H"),
+                "source": "ECMWF IFS 0.25°",
+                "bounds": [-180.125, -MERC_MAX_LAT, 179.875, MERC_MAX_LAT],
+                "wind_grid": {"w": 720, "h": 361, "lon0": -180.0, "lat0": 90.0, "step": 0.5, "min": -40, "max": 40},
+                "frames": frames,
+            }
+
+    manifest = {
+        "version": 1,
+        "generated": now.strftime("%Y-%m-%dT%H:%MZ"),
+        "attribution": "Satellite: NOAA GMGSI · Forecast: ECMWF IFS open data (CC BY 4.0)",
+        "sat": sat_frames,
+        "model": model,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+    total = sum((out / u).stat().st_size for u in uploads if (out / u).exists())
+    log(f"new files: {len(uploads)}, {total / 1e6:.1f} MB")
+
+    if ftp:
+        for i, rel in enumerate(uploads, 1):
+            ftp.put(out / rel, rel)
+            if i % 20 == 0:
+                log(f"uploaded {i}/{len(uploads)}")
+        ftp.put(out / "manifest.json", "manifest.json")
+        # remove expired satellite frames and old model runs
+        keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", [])}
+        for n in ftp.listdir("sat"):
+            if n.endswith(".webp") and n not in keep_sat:
+                ftp.delete(f"sat/{n}")
+        if model:
+            for n in ftp.listdir("model"):
+                if re.fullmatch(r"\d{10}", n) and n != model["run"]:
+                    ftp.rmtree(f"model/{n}")
+        ftp.close()
+        log("upload done")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

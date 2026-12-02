@@ -1,0 +1,21 @@
+# Weather map data uploaded by the processing pipeline (PMTiles, wind grids, manifest.json).
+Options -Indexes
+# Never execute scripts here – this folder is written by an automated FTP account.
+<FilesMatch "\.(php|phtml|phar|php[0-9]|cgi|pl|py|sh)$">
+    Require all denied
+</FilesMatch>
+AddType application/octet-stream .pmtiles .bin
+AddType application/json .json
+# PMTiles are read with HTTP Range requests – compression would break the byte offsets.
+<IfModule mod_setenvif.c>
+    SetEnvIfNoCase Request_URI "\.(pmtiles|bin)$" no-gzip dont-vary
+</IfModule>
+<IfModule mod_headers.c>
+    Header set Access-Control-Allow-Origin "*"
+    <FilesMatch "manifest\.json$">
+        Header set Cache-Control "public, max-age=120"
+    </FilesMatch>
+    <FilesMatch "\.(pmtiles|bin|webp)$">
+        Header set Cache-Control "public, max-age=86400, immutable"
+    </FilesMatch>
+</IfModule>

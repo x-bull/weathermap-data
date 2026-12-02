@@ -1,0 +1,5 @@
+numpy
+pillow
+h5py
+eccodes
+ecmwf-opendata
