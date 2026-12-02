@@ -13,7 +13,8 @@ Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
   manifest.json
   sat/<YYYYMMDDHH>_<col><row>.webp         white clouds with alpha, Mercator chunks
   model/<run>/<step>_clouds.webp           forecast cloud cover (white + alpha)
-  model/<run>/<step>_precip.webp           precipitation rate colour scale
+  model/<run>/<step>_precip.webp           precipitation rate colour scale (rain blue-green, snow cyan-violet)
+  model/<run>/<step>_snow.webp             snow depth on the ground (cm)
   model/<run>/<step>_temp.webp             2 m temperature colour scale
   model/<run>/<step>_wind.webp             lossless u/v grid, 0.5 deg lat/lon (R=u, G=v)
 
@@ -189,7 +190,7 @@ def model_download(target: Path) -> dt.datetime:
     from ecmwf.opendata import Client
 
     client = Client(source="ecmwf", model="ifs", resol="0p25")
-    res = client.retrieve(type="fc", step=MODEL_STEPS, param=["10u", "10v", "2t", "tp", "tcc"],
+    res = client.retrieve(type="fc", step=MODEL_STEPS, param=["10u", "10v", "2t", "tp", "tcc", "sf", "sd", "rsn"],
                           target=str(target))
     return res.datetime
 
@@ -241,6 +242,16 @@ PRECIP_STOPS = [  # mm/h
     (0.5, (60, 120, 245, 190)), (1.0, (30, 170, 90, 215)), (2.5, (240, 220, 40, 230)),
     (5.0, (250, 140, 20, 240)), (10.0, (225, 30, 30, 245)), (25.0, (200, 40, 200, 250)),
 ]
+SNOWFALL_STOPS = [  # mm/h water equivalent of falling snow
+    (0.0, (200, 240, 255, 0)), (0.08, (200, 240, 255, 0)), (0.15, (200, 240, 255, 140)),
+    (0.5, (150, 225, 255, 200)), (1.0, (190, 185, 255, 220)), (2.5, (215, 140, 255, 235)),
+    (5.0, (240, 100, 220, 245)), (10.0, (255, 60, 160, 250)),
+]
+SNOWDEPTH_STOPS = [  # cm of snow on the ground
+    (0.0, (235, 245, 255, 0)), (0.8, (235, 245, 255, 0)), (1.0, (235, 245, 255, 110)),
+    (5.0, (205, 228, 255, 165)), (10.0, (165, 205, 252, 195)), (25.0, (125, 165, 240, 215)),
+    (50.0, (95, 115, 222, 230)), (100.0, (115, 75, 200, 240)), (200.0, (150, 60, 170, 245)),
+]
 TEMP_STOPS = [  # deg C
     (-45, (90, 30, 120, 255)), (-30, (120, 70, 200, 255)), (-18, (60, 90, 220, 255)),
     (-8, (60, 160, 230, 255)), (0, (130, 220, 235, 255)), (6, (110, 200, 140, 255)),
@@ -264,7 +275,30 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
             prev = max(0, s - 3)
             pr = (f[("tp", s)] - f[("tp", prev)]) * 1000 / (s - prev)
         pr = np.clip(pr, 0, None)
-        save_webp(Image.fromarray(colorize(to_mercator(pr), PRECIP_STOPS), "RGBA"), out / f"{base}_precip.webp", quality=72)
+        # snow share of the precipitation (ECMWF snowfall "sf", same accumulation as "tp")
+        if ("sf", s) in f:
+            if s == 0:
+                sr = f.get(("sf", 3), f[("sf", 0)]) * 1000 / 3
+            else:
+                sr = (f[("sf", s)] - f[("sf", prev)]) * 1000 / (s - prev)
+            snowy = np.clip(sr, 0, None) >= 0.5 * np.maximum(pr, 1e-6)
+        else:
+            snowy = np.zeros_like(pr, dtype=bool)
+        prm = to_mercator(pr)
+        img = colorize(prm, PRECIP_STOPS)
+        snow_m = to_mercator(snowy.astype(np.float32)) >= 0.5
+        img[snow_m] = colorize(prm[snow_m], SNOWFALL_STOPS)
+        save_webp(Image.fromarray(img, "RGBA"), out / f"{base}_precip.webp", quality=72)
+
+        snow_rel = None
+        if ("sd", s) in f:
+            rho = f.get(("rsn", s))
+            rho = rho if rho is not None else 300.0
+            rho = np.clip(rho, 50.0, 700.0)
+            depth_cm = np.clip(f[("sd", s)], 0, None) * 1000.0 / rho * 100.0
+            snow_rel = f"{base}_snow.webp"
+            save_webp(Image.fromarray(colorize(to_mercator(depth_cm), SNOWDEPTH_STOPS), "RGBA").resize((1024, 1024), Image.BILINEAR),
+                      out / snow_rel, quality=70)
 
         t = to_mercator(f[("2t", s)] - 273.15)
         save_webp(Image.fromarray(colorize(t, TEMP_STOPS)[..., :3], "RGB").resize((720, 720), Image.BILINEAR),
@@ -290,6 +324,7 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
             "precip": f"{base}_precip.webp",
             "temp": f"{base}_temp.webp",
             "wind": f"{base}_wind.webp",
+            **({"snow": snow_rel} if snow_rel else {}),
         })
     return frames
 
@@ -443,7 +478,7 @@ def main():
             run = model_download(grib)
             frames = model_process(grib, run, out)
             for fr in frames:
-                uploads += [fr["clouds"], fr["precip"], fr["temp"], fr["wind"]]
+                uploads += [fr["clouds"], fr["precip"], fr["temp"], fr["wind"]] + ([fr["snow"]] if "snow" in fr else [])
             model = {
                 "run": run.strftime("%Y%m%d%H"),
                 "source": "ECMWF IFS 0.25°",
