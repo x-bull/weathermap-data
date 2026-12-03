@@ -12,6 +12,7 @@ Sources
 Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
   manifest.json
   sat/<YYYYMMDDHH>_<col><row>.webp         white clouds with alpha, Mercator chunks
+                                           (sd 2x1, hd 4x2 for the newest frame, w 8x4 small pieces for widgets)
   model/<run>/<step>_clouds.webp           forecast cloud cover (white + alpha)
   model/<run>/<step>_precip.webp           precipitation rate colour scale (rain blue-green, snow cyan-violet)
   model/<run>/<step>_snow.webp             snow depth on the ground (cm)
@@ -164,8 +165,10 @@ def box_blur(img: np.ndarray, r: int) -> np.ndarray:
     return blur1(blur1(img, 0), 1)
 
 
-def sat_chunks(grid, stamp: str, out: Path, hd: bool) -> list[dict]:
+def sat_chunks(grid, stamp: str, out: Path, hd: bool, widget: bool = False) -> list[dict]:
     """hd=True: full resolution in 4x2 chunks; otherwise 2x2-averaged half resolution in 2x1 chunks.
+    widget=True: the half resolution cut into small 8x4 chunks, so a home-screen widget downloads only the
+    one or two pieces under its area (~50 kB each) instead of half the world.
     Every chunk stays below 2048 px so it fits the texture limit of any phone GPU."""
     alpha, shade, west, dlon, y_top, dy = grid
     if not hd:
@@ -182,8 +185,8 @@ def sat_chunks(grid, stamp: str, out: Path, hd: bool) -> list[dict]:
     h, w = alpha.shape
     y_edges = y_top + dy * np.arange(h + 1)
     chunks = []
-    cols, rows = (4, 2) if hd else (2, 1)
-    suffix = "hd" if hd else "sd"
+    cols, rows = (4, 2) if hd else (8, 4) if widget else (2, 1)
+    suffix = "hd" if hd else "w" if widget else "sd"
     cw, rh = math.ceil(w / cols), math.ceil(h / rows)
     for r in range(rows):
         for c in range(cols):
@@ -497,10 +500,11 @@ def main():
         for stamp, key in avail:
             prev = sat_old.get(stamp)
             want_hd = stamp == newest
-            if prev and (not want_hd or prev.get("hd")):
+            if prev and (not want_hd or (prev.get("hd") and prev.get("w"))):
                 fr = dict(prev)
                 if not want_hd:
                     fr.pop("hd", None)
+                    fr.pop("w", None)
                 sat_frames.append(fr)
                 continue
             log("satellite", stamp, "(hd)" if want_hd else "")
@@ -514,7 +518,8 @@ def main():
                 uploads.extend(c["url"] for c in fr["chunks"])
             if want_hd:
                 fr["hd"] = sat_chunks(grid, stamp, out, hd=True)
-                uploads.extend(c["url"] for c in fr["hd"])
+                fr["w"] = sat_chunks(grid, stamp, out, hd=False, widget=True)
+                uploads.extend(c["url"] for c in fr["hd"] + fr["w"])
             sat_frames.append(fr)
         sat_frames.sort(key=lambda x: x["id"])
     else:
@@ -564,7 +569,7 @@ def main():
                 log(f"uploaded {i}/{len(uploads)}")
         ftp.put(out / "manifest.json", "manifest.json")
         # remove expired satellite frames and old model runs
-        keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", [])}
+        keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", []) + f.get("w", [])}
         for n in ftp.listdir("sat"):
             if n.endswith(".webp") and n not in keep_sat:
                 ftp.delete(f"sat/{n}")
