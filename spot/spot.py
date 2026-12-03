@@ -8,7 +8,9 @@ Sources (only data that may be redistributed commercially):
 
 Output (--out dir):
   spot/index.json        {"updated", "fx": {"CZK": 25.1, ...}, "zones": [{"id", "updated", "until"}]}
-  spot/<ZONE>.json       {"zone", "updated", "source", "start" (unix s), "step" (s), "prices" [EUR/MWh]}
+  spot/<ZONE>.json       {"zone", "updated", "source", "start" (unix s), "step" (s), "prices" [EUR/MWh], "days" [30 days]}
+  spot/<ZONE>-days.json  {"zone", "updated", "backfilled", "days" [{"d", "avg", "min", "max"}]} - up to LONG_DAYS days,
+                         merged with the previously published file (backfilled once with a one-year request).
 
 Usage:  python spot.py --out ../out [--upload]   (FTP_HOST/FTP_USER/FTP_PASS/FTP_DIR for --upload)
 """
@@ -73,6 +75,28 @@ FX = ["CZK", "PLN", "HUF", "SEK", "DKK", "NOK", "CHF", "RON", "BGN"]
 
 
 HISTORY_DAYS = 30
+LONG_DAYS = 400
+PUBLIC_URL = os.environ.get("SPOT_PUBLIC_URL", "https://wedevplay.com/data/spot/")
+
+
+def previous_long(zone):
+    """The long daily history published last time ({} if none / not reachable)."""
+    try:
+        r = requests.get(f"{PUBLIC_URL}{zone}-days.json", headers={"User-Agent": UA}, timeout=30)
+        if r.status_code == 200:
+            return r.json()
+    except Exception as e:
+        print(f"{zone}: previous history: {e}", file=sys.stderr)
+    return {}
+
+
+def merge_days(*lists, limit=LONG_DAYS):
+    """Later lists win for the same date; newest [limit] days, sorted."""
+    by = {}
+    for lst in lists:
+        for d in lst or []:
+            by[d["d"]] = d
+    return [by[k] for k in sorted(by)][-limit:]
 
 
 def window():
@@ -227,6 +251,28 @@ def main():
             continue
         doc = {"zone": zone, "updated": now, "source": src, "start": t0, "step": 900, "prices": prices, "days": days}
         files[f"{zone}.json"] = json.dumps(doc, separators=(",", ":"))
+        # Long history (PRO: 12 months): previous file + today's 30 days; one-off backfill of a year.
+        prev = previous_long(zone)
+        backfill = []
+        backfilled = bool(prev.get("backfilled"))
+        if not backfilled:
+            try:
+                year_start = hist_start - dt.timedelta(days=365 - HISTORY_DAYS)
+                if token:
+                    old = from_entsoe(ZONES[zone], token, year_start, hist_start)
+                else:
+                    old = from_energy_charts(zone, year_start, hist_start)
+                    time.sleep(6)
+                backfill = daily_stats(old or [], hist_start.timestamp())
+                backfilled = True
+                print(f"{zone}: backfilled {len(backfill)} days")
+            except Exception as e:
+                print(f"{zone}: backfill: {e}", file=sys.stderr)
+        long_days = merge_days(prev.get("days"), backfill, days)
+        files[f"{zone}-days.json"] = json.dumps(
+            {"zone": zone, "updated": now, "backfilled": backfilled, "days": long_days},
+            separators=(",", ":"),
+        )
         index.append({"id": zone, "updated": now, "until": t0 + 900 * len(prices)})
         print(f"{zone}: {len(prices)} quarters until {dt.datetime.fromtimestamp(t0 + 900 * len(prices), BERLIN)}")
     try:
