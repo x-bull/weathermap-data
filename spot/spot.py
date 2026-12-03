@@ -65,6 +65,10 @@ ZONES = {
     "GR": "10YGR-HTSO-----Y",
 }
 
+# Zones Energy-Charts publishes as CC BY 4.0 (Bundesnetzagentur | SMARD.de), checked 2026-12-03.
+# Without an ENTSO-E token only these are requested (the licence is still verified per response).
+SMARD_CC_BY = {"CZ", "DE-LU", "AT", "PL", "HU", "SI", "NL", "BE", "FR", "CH", "IT-North", "DK1", "DK2", "SE4", "NO2"}
+
 FX = ["CZK", "PLN", "HUF", "SEK", "DKK", "NOK", "CHF", "RON", "BGN"]
 
 
@@ -181,7 +185,7 @@ def main():
     os.makedirs(outdir, exist_ok=True)
     files = {}
     index = []
-    zones = args.zones.split(",") if args.zones else list(ZONES)
+    zones = args.zones.split(",") if args.zones else [z for z in ZONES if token or z in SMARD_CC_BY]
     for zone in zones:
         try:
             if token:
