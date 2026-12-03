@@ -20,3 +20,9 @@ python build.py --out ../out --upload        # build + FTP upload
 
 Upload settings come from the environment: `FTP_HOST`, `FTP_USER`, `FTP_PASS`, `FTP_DIR` (data root on the FTP account).
 On GitHub the first three are repository secrets used by [`.github/workflows/weather-data.yml`](.github/workflows/weather-data.yml).
+
+## Electricity spot prices (`spot/`)
+
+Day-ahead prices per 15 minutes for the Spot Price app → `spot/index.json` + `spot/<ZONE>.json` (EUR/MWh, ECB fx rates).
+Sources: ENTSO-E Transparency Platform when the `ENTSOE_TOKEN` secret is set, otherwise Energy-Charts
+(only zones licensed CC BY 4.0 from Bundesnetzagentur | SMARD.de). Workflow [`spot-data.yml`](.github/workflows/spot-data.yml).
