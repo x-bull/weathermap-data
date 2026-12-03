@@ -142,12 +142,13 @@ def sat_load(key: str):
     # Local contrast: an overcast deck has small differences in cloud-top temperature; amplifying them
     # against a ~25 px neighbourhood shows waves, edges and thicker parts instead of a flat white veil.
     filled = np.where(missing, 0, data)
-    enh = data + 1.4 * (data - box_blur(filled, 12))
-    a = np.clip((enh - 108.0) / (205.0 - 108.0), 0, 1) ** 0.85
+    enh = data + 1.8 * (data - box_blur(filled, 12))
+    # threshold only slightly below clear cold ground, steeper curve so thin cloud shows clearly
+    a = np.clip((enh - 104.0) / (198.0 - 104.0), 0, 1) ** 0.7
     a[missing] = 0
     # Shading: low, warm cloud grey, high cold tops bright white (gives depth on a dark map).
-    shade = 0.58 + 0.42 * np.clip((enh - 118.0) / (200.0 - 118.0), 0, 1)
-    return (a * 235).astype(np.float32), (shade * 255).astype(np.float32), west, dlon, y_top, dy
+    shade = 0.52 + 0.48 * np.clip((enh - 114.0) / (196.0 - 114.0), 0, 1) ** 0.9
+    return (a * 250).astype(np.float32), (shade * 255).astype(np.float32), west, dlon, y_top, dy
 
 
 def box_blur(img: np.ndarray, r: int) -> np.ndarray:
@@ -330,7 +331,7 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
         cc = np.clip(to_mercator(f[("tcc", s)]), 0, 1)
         rgba = np.empty(cc.shape + (4,), np.uint8)
         rgba[..., :3] = 255
-        rgba[..., 3] = (np.clip((cc - 0.08) / 0.92, 0, 1) ** 1.2 * 215).astype(np.uint8)
+        rgba[..., 3] = (np.clip((cc - 0.08) / 0.92, 0, 1) ** 1.0 * 235).astype(np.uint8)
         save_webp(Image.fromarray(rgba, "RGBA").resize((1024, 1024), Image.BILINEAR), out / f"{base}_clouds.webp", quality=62)
 
         u = f[("10u", s)][::2, ::2]
