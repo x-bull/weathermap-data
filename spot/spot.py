@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-UA = "SpotPriceData/1.0 (+https://wedevplay.com/apps/spot-price/)"
+UA = "ChorewattData/1.0 (+https://wedevplay.com/apps/chorewatt/)"
 BERLIN = ZoneInfo("Europe/Berlin")
 
 # Bidding zone id -> ENTSO-E EIC code. Energy-Charts uses the same ids (bzn=...).
@@ -72,10 +72,30 @@ SMARD_CC_BY = {"CZ", "DE-LU", "AT", "PL", "HU", "SI", "NL", "BE", "FR", "CH", "I
 FX = ["CZK", "PLN", "HUF", "SEK", "DKK", "NOK", "CHF", "RON", "BGN"]
 
 
+HISTORY_DAYS = 30
+
+
 def window():
-    """Yesterday 00:00 .. day after tomorrow 00:00 (Berlin time)."""
+    """(history start, yesterday 00:00, day after tomorrow 00:00) in Berlin time.
+    One request covers the history (daily stats) and the detailed prices."""
     today = dt.datetime.now(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
-    return today - dt.timedelta(days=1), today + dt.timedelta(days=2)
+    return today - dt.timedelta(days=HISTORY_DAYS), today - dt.timedelta(days=1), today + dt.timedelta(days=2)
+
+
+def daily_stats(points, until):
+    """[(unix, price)] -> [{"d": "YYYY-MM-DD", "avg", "min", "max"}] per Berlin day, complete days before [until]."""
+    days = {}
+    for t, p in points:
+        if t >= until:
+            continue
+        days.setdefault(dt.datetime.fromtimestamp(t, BERLIN).date().isoformat(), []).append(p)
+    out = []
+    for d in sorted(days):
+        v = days[d]
+        if len(v) < 20:  # incomplete day (needs >= 20 hours or quarters)
+            continue
+        out.append({"d": d, "avg": round(sum(v) / len(v), 2), "min": round(min(v), 2), "max": round(max(v), 2)})
+    return out
 
 
 def to_grid(points, step=900):
@@ -179,7 +199,7 @@ def main():
     ap.add_argument("--zones", help="comma separated subset")
     args = ap.parse_args()
     token = os.environ.get("ENTSOE_TOKEN", "").strip()
-    start, end = window()
+    hist_start, start, end = window()
     now = int(time.time())
     outdir = os.path.join(args.out, "spot")
     os.makedirs(outdir, exist_ok=True)
@@ -189,9 +209,9 @@ def main():
     for zone in zones:
         try:
             if token:
-                pts, src = from_entsoe(ZONES[zone], token, start, end), "ENTSO-E Transparency Platform"
+                pts, src = from_entsoe(ZONES[zone], token, hist_start, end), "ENTSO-E Transparency Platform"
             else:
-                pts, src = from_energy_charts(zone, start, end), "Bundesnetzagentur | SMARD.de (CC BY 4.0) via Energy-Charts"
+                pts, src = from_energy_charts(zone, hist_start, end), "Bundesnetzagentur | SMARD.de (CC BY 4.0) via Energy-Charts"
                 time.sleep(6)  # be polite, the API rate-limits bursts
         except Exception as e:  # one zone must not break the others
             print(f"{zone}: {e}", file=sys.stderr)
@@ -199,8 +219,13 @@ def main():
         if not pts:
             print(f"{zone}: no licensed data")
             continue
-        t0, prices = to_grid(pts)
-        doc = {"zone": zone, "updated": now, "source": src, "start": t0, "step": 900, "prices": prices}
+        # Daily history up to today (today is complete once published), detailed prices from yesterday.
+        days = daily_stats(pts, (start + dt.timedelta(days=2)).timestamp())
+        t0, prices = to_grid([x for x in pts if x[0] >= start.timestamp()])
+        if not prices:
+            print(f"{zone}: no recent data")
+            continue
+        doc = {"zone": zone, "updated": now, "source": src, "start": t0, "step": 900, "prices": prices, "days": days}
         files[f"{zone}.json"] = json.dumps(doc, separators=(",", ":"))
         index.append({"id": zone, "updated": now, "until": t0 + 900 * len(prices)})
         print(f"{zone}: {len(prices)} quarters until {dt.datetime.fromtimestamp(t0 + 900 * len(prices), BERLIN)}")
