@@ -427,6 +427,13 @@ class Ftp:
         tmp = f"{self.base}/{rel}.part"
         with open(local, "rb") as fh:
             self.ftp.storbinary(f"STOR {tmp}", fh)
+        # rename over the old file first, so the app never sees a moment without manifest.json;
+        # only when the host refuses to overwrite, delete and rename (short gap, the app retries)
+        try:
+            self.ftp.rename(tmp, f"{self.base}/{rel}")
+            return
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self.ftp.delete(f"{self.base}/{rel}")
         except Exception:  # noqa: BLE001
