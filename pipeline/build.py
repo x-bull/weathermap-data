@@ -111,6 +111,21 @@ def sat_list_hours(now: dt.datetime, hours: int) -> list[tuple[str, str]]:
     return found
 
 
+def wait_for_satellite(minutes: int) -> bool:
+    """Wait until NOAA has the picture of the current hour (it appears at about HH:39). False when it does not come."""
+    hour = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, minute=0, second=0, microsecond=0)
+    prefix = hour.strftime("GMGSI_LW/%Y/%m/%d/%H/")
+    end = time.time() + minutes * 60
+    log("waiting for", prefix)
+    while True:
+        if b".nc</Key>" in http_get(f"{SAT_BUCKET}/?list-type=2&prefix={prefix}"):
+            return True
+        if time.time() >= end:
+            log("no new satellite picture")
+            return False
+        time.sleep(45)
+
+
 def sat_load(key: str):
     """Download one GMGSI IR mosaic and return the cloud-opacity grid and its Mercator geometry."""
     import h5py
@@ -213,13 +228,39 @@ def sat_chunks(grid, stamp: str, out: Path, hd: bool, widget: bool = False) -> l
 
 # --------------------------------------------------------------------------- model
 
-def model_download(target: Path) -> dt.datetime:
+def model_client(source: str):
     from ecmwf.opendata import Client
 
-    client = Client(source="ecmwf", model="ifs", resol="0p25")
-    res = client.retrieve(type="fc", step=MODEL_STEPS, param=["10u", "10v", "2t", "tp", "tcc", "sf", "sd", "rsn"],
-                          target=str(target))
-    return res.datetime
+    # the client's default is 500 retries of 120 s; a mirror that fails should hand over to the next one quickly
+    few = {} if source == "ecmwf" else {"maximum_retries": 3, "retry_after": 5, "use_server_retry_after": False}
+    return Client(source=source, model="ifs", resol="0p25", **few)
+
+
+# Google's public mirror first: ECMWF's own server throttles downloads (the same 80 MB took over 30 minutes).
+MODEL_SOURCES = ("google", "ecmwf")
+
+
+def from_any_source(what: str, fn):
+    """Return fn(client) from the first source that works."""
+    for source in MODEL_SOURCES:
+        try:
+            res = fn(model_client(source))
+            log(what, "from", source)
+            return res
+        except Exception as e:  # noqa: BLE001
+            log(what, source, "failed:", type(e).__name__, str(e)[:200])
+            if source == MODEL_SOURCES[-1]:
+                raise
+
+
+def model_latest() -> dt.datetime:
+    return from_any_source("model check", lambda c: c.latest(type="fc", step=MODEL_STEPS[-1], param="10u"))
+
+
+def model_download(run: dt.datetime, target: Path) -> dt.datetime:
+    return from_any_source("model download", lambda c: c.retrieve(
+        date=run.strftime("%Y%m%d"), time=run.hour, type="fc", step=MODEL_STEPS,
+        param=["10u", "10v", "2t", "tp", "tcc", "sf", "sd", "rsn"], target=str(target)).datetime)
 
 
 def model_read(path: Path) -> dict[tuple[str, int], np.ndarray]:
@@ -481,11 +522,15 @@ def main():
     ap.add_argument("--upload", action="store_true")
     ap.add_argument("--skip-model", action="store_true")
     ap.add_argument("--skip-sat", action="store_true")
+    ap.add_argument("--wait-sat", type=int, default=0, metavar="MIN",
+                    help="wait up to MIN minutes for a satellite picture newer than the published one; stop when none comes")
     ap.add_argument("--full", action="store_true", help="ignore the existing manifest and rebuild/upload everything")
     args = ap.parse_args()
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    if args.wait_sat and not wait_for_satellite(args.wait_sat):
+        return
     now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
     ftp = Ftp() if args.upload else None
@@ -532,19 +577,47 @@ def main():
     else:
         sat_frames = list(sat_old.values())
 
-    # model ----------------------------------------------------------------
     model = old.get("model")
+
+    def write_manifest():
+        manifest = {
+            "version": 1,
+            "generated": now.strftime("%Y-%m-%dT%H:%MZ"),
+            "attribution": "Satellite: NOAA GMGSI · Forecast: ECMWF IFS open data (CC BY 4.0)",
+            "sat": sat_frames,
+            "model": model,
+        }
+        (out / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+
+    def publish():
+        """Upload everything prepared so far, then the manifest that points to it."""
+        write_manifest()
+        total = sum((out / u).stat().st_size for u in uploads if (out / u).exists())
+        log(f"new files: {len(uploads)}, {total / 1e6:.1f} MB")
+        if not ftp:
+            return
+        ftp.ensure()  # processing may have taken minutes; the host closes idle connections
+        for i, rel in enumerate(uploads, 1):
+            ftp.put(out / rel, rel)
+            if i % 20 == 0:
+                log(f"uploaded {i}/{len(uploads)}")
+        ftp.put(out / "manifest.json", "manifest.json")
+        uploads.clear()
+
+    # A new model run takes 5-35 minutes; the satellite picture must not wait for it.
+    if uploads and model:
+        publish()
+
+    # model ----------------------------------------------------------------
     if not args.skip_model:
         grib = out.parent / "ecmwf.grib2"
-        from ecmwf.opendata import Client
-
-        latest = Client(source="ecmwf", model="ifs", resol="0p25").latest(type="fc", step=MODEL_STEPS[-1], param="10u")
+        latest = model_latest()
         rid = latest.strftime("%Y%m%d%H")
         if model and model.get("run") == rid:
             log("model run unchanged", rid)
         else:
             log("model run", rid, "download")
-            run = model_download(grib)
+            run = model_download(latest, grib)
             frames = model_process(grib, run, out)
             for fr in frames:
                 uploads += [fr["clouds"], fr["precip"], fr["temp"], fr["wind"]] + ([fr["snow"]] if "snow" in fr else [])
@@ -557,24 +630,9 @@ def main():
                 "frames": frames,
             }
 
-    manifest = {
-        "version": 1,
-        "generated": now.strftime("%Y-%m-%dT%H:%MZ"),
-        "attribution": "Satellite: NOAA GMGSI · Forecast: ECMWF IFS open data (CC BY 4.0)",
-        "sat": sat_frames,
-        "model": model,
-    }
-    (out / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
-    total = sum((out / u).stat().st_size for u in uploads if (out / u).exists())
-    log(f"new files: {len(uploads)}, {total / 1e6:.1f} MB")
+    publish()
 
     if ftp:
-        ftp.ensure()  # processing may have taken minutes; the host closes idle connections
-        for i, rel in enumerate(uploads, 1):
-            ftp.put(out / rel, rel)
-            if i % 20 == 0:
-                log(f"uploaded {i}/{len(uploads)}")
-        ftp.put(out / "manifest.json", "manifest.json")
         # remove expired satellite frames and old model runs
         keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", []) + f.get("w", [])}
         for n in ftp.listdir("sat"):

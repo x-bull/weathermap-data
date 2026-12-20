@@ -1,9 +1,12 @@
 # Hourly weather data build: NOAA GMGSI satellite + ECMWF open data -> overlay images -> FTP (wedevplay.com/data)
 name: weather-data
 
+# Started at HH:00 by the WEDOS cron (server/cron/dispatch.php), which cannot run at any other minute.
+# 1. publish anything missed and, when there is one, the new forecast run
+# 2. wait for the satellite picture of this hour (NOAA publishes it at about HH:39) and publish it right away
 on:
   schedule:
-    - cron: "40 * * * *"   # GMGSI hour HH appears ~HH:35 UTC
+    - cron: "40 * * * *"   # backup only, GitHub starts it rarely
   workflow_dispatch:
     inputs:
       full:
@@ -18,7 +21,12 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 110
+    env:
+      FTP_HOST: ${{ secrets.FTP_HOST }}
+      FTP_USER: ${{ secrets.FTP_USER }}
+      FTP_PASS: ${{ secrets.FTP_PASS }}
+      FTP_DIR: "/"   # the FTP account is restricted to the data folder
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,9 +37,8 @@ jobs:
       - run: pip install -r pipeline/requirements.txt
       - name: Build and upload
         working-directory: pipeline
-        env:
-          FTP_HOST: ${{ secrets.FTP_HOST }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASS: ${{ secrets.FTP_PASS }}
-          FTP_DIR: "/"   # the FTP account is restricted to the data folder
         run: python build.py --out ../out --upload ${{ inputs.full && '--full' || '' }}
+      - name: Newest satellite picture
+        if: ${{ !cancelled() }}
+        working-directory: pipeline
+        run: python build.py --out ../out --upload --skip-model --wait-sat 55
