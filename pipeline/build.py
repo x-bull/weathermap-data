@@ -556,7 +556,10 @@ def main():
                 fr = dict(prev)
                 if not want_hd:
                     fr.pop("hd", None)
-                    fr.pop("w", None)
+                    # the small pieces stay on the server for the playback in the widget; "wk" says so without
+                    # listing them again (same names and bounds as those of the newest frame)
+                    if fr.pop("w", None):
+                        fr["wk"] = 1
                 sat_frames.append(fr)
                 continue
             log("satellite", stamp, "(hd)" if want_hd else "")
@@ -635,8 +638,9 @@ def main():
     if ftp:
         # remove expired satellite frames and old model runs
         keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", []) + f.get("w", [])}
+        keep_small = {f["id"] for f in sat_frames if f.get("wk")}
         for n in ftp.listdir("sat"):
-            if n.endswith(".webp") and n not in keep_sat:
+            if n.endswith(".webp") and n not in keep_sat and not (n[:10] in keep_small and n[10:12] == "_w"):
                 ftp.delete(f"sat/{n}")
         if model:
             for n in ftp.listdir("model"):
