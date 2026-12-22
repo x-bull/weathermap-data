@@ -12,12 +12,10 @@ Output (--out dir):
   spot/<ZONE>-days.json  {"zone", "updated", "backfilled", "days" [{"d", "avg", "min", "max"}]} - up to LONG_DAYS days,
                          merged with the previously published file (backfilled once with a one-year request).
 
-Usage:  python spot.py --out ../out [--upload]   (FTP_HOST/FTP_USER/FTP_PASS/FTP_DIR for --upload)
+Usage:  python spot.py --out ../out [--upload]   (settings for --upload: ../pipeline/remote.py)
 """
 import argparse
 import datetime as dt
-import ftplib
-import io
 import json
 import os
 import sys
@@ -291,23 +289,15 @@ def main():
 
 
 def upload(files):
-    ftp = ftplib.FTP(os.environ["FTP_HOST"], timeout=60)
-    ftp.login(os.environ["FTP_USER"], os.environ["FTP_PASS"])
-    ftp.cwd(os.environ.get("FTP_DIR", "/"))
-    try:
-        ftp.mkd("spot")
-    except ftplib.error_perm:
-        pass
-    ftp.cwd("spot")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pipeline"))
+    from remote import Remote, verify_live
+
+    remote = Remote()
     # index.json last, so the app never sees an index pointing to missing data
     for name in sorted(files, key=lambda n: n == "index.json"):
-        ftp.storbinary(f"STOR {name}.tmp", io.BytesIO(files[name].encode()))
-        try:
-            ftp.delete(name)
-        except ftplib.error_perm:
-            pass
-        ftp.rename(f"{name}.tmp", name)
-    ftp.quit()
+        remote.put_bytes(files[name].encode(), f"spot/{name}")
+    remote.close()
+    verify_live("spot/index.json", files["index.json"].encode())
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ Images are Web-Mercator overlays: the app places each one with its "bounds"
 
 Usage
   python build.py --out ../.cache/out                  # build locally only
-  python build.py --out ../.cache/out --upload         # build + FTP upload
-FTP settings come from env: FTP_HOST, FTP_USER, FTP_PASS, FTP_DIR.
+  python build.py --out ../.cache/out --upload         # build + SFTP upload
+SFTP settings come from env, see remote.py.
 """
 from __future__ import annotations
 
@@ -400,120 +400,6 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
     return frames
 
 
-# --------------------------------------------------------------------------- upload
-
-class Ftp:
-    def __init__(self):
-        import ftplib
-
-        root = os.environ.get("FTP_DIR", "domains/wedevplay.com/data").strip("/")
-        self.base = f"/{root}" if root else ""
-        self._dirs: set[str] = set()
-        self.connect()
-
-    def connect(self):
-        """(Re)open the connection. The host drops idle connections (minutes of processing between uploads)."""
-        import ftplib
-
-        try:
-            self.ftp.close()
-        except Exception:  # noqa: BLE001
-            pass
-        self.ftp = ftplib.FTP(os.environ["FTP_HOST"], timeout=120)
-        self.ftp.login(os.environ["FTP_USER"], os.environ["FTP_PASS"])
-        self.ftp.set_pasv(True)
-
-    def ensure(self):
-        """Reconnect when the server has closed the idle connection."""
-        try:
-            self.ftp.voidcmd("NOOP")
-        except Exception:  # noqa: BLE001
-            log("ftp reconnect")
-            self.connect()
-
-    def read(self, rel: str) -> bytes | None:
-        buf = io.BytesIO()
-        try:
-            self.ftp.retrbinary(f"RETR {self.base}/{rel}", buf.write)
-            return buf.getvalue()
-        except Exception:  # noqa: BLE001
-            return None
-
-    def _mkdirs(self, rel_dir: str):
-        path = self.base
-        for part in [p for p in rel_dir.split("/") if p]:
-            path += "/" + part
-            if path in self._dirs:
-                continue
-            try:
-                self.ftp.mkd(path)
-            except Exception:  # noqa: BLE001  (exists)
-                pass
-            self._dirs.add(path)
-
-    def put(self, local: Path, rel: str):
-        for attempt in range(3):
-            try:
-                self._put(local, rel)
-                return
-            except Exception as e:  # noqa: BLE001
-                if attempt == 2:
-                    raise
-                log("ftp retry", rel, type(e).__name__)
-                time.sleep(3)
-                self.connect()
-
-    def _put(self, local: Path, rel: str):
-        self._mkdirs(os.path.dirname(rel))
-        tmp = f"{self.base}/{rel}.part"
-        with open(local, "rb") as fh:
-            self.ftp.storbinary(f"STOR {tmp}", fh)
-        # rename over the old file first, so the app never sees a moment without manifest.json;
-        # only when the host refuses to overwrite, delete and rename (short gap, the app retries)
-        try:
-            self.ftp.rename(tmp, f"{self.base}/{rel}")
-            return
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.ftp.delete(f"{self.base}/{rel}")
-        except Exception:  # noqa: BLE001
-            pass
-        self.ftp.rename(tmp, f"{self.base}/{rel}")
-
-    def listdir(self, rel: str) -> list[str]:
-        try:
-            return [os.path.basename(n) for n in self.ftp.nlst(f"{self.base}/{rel}")]
-        except Exception:  # noqa: BLE001
-            return []
-
-    def rmtree(self, rel: str):
-        p = f"{self.base}/{rel}"
-        for n in self.listdir(rel):
-            if n in (".", ".."):
-                continue
-            try:
-                self.ftp.delete(f"{p}/{n}")
-            except Exception:  # noqa: BLE001
-                self.rmtree(f"{rel}/{n}")
-        try:
-            self.ftp.rmd(p)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def delete(self, rel: str):
-        try:
-            self.ftp.delete(f"{self.base}/{rel}")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def close(self):
-        try:
-            self.ftp.quit()
-        except Exception:  # noqa: BLE001
-            pass
-
-
 # --------------------------------------------------------------------------- main
 
 def main():
@@ -533,10 +419,12 @@ def main():
         return
     now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
-    ftp = Ftp() if args.upload else None
+    if args.upload:
+        from remote import Remote, verify_live
+    remote = Remote() if args.upload else None
     old = {}
-    raw = ftp.read("manifest.json") if ftp else None
-    if raw is None and not ftp and (out / "manifest.json").exists():
+    raw = remote.read("manifest.json") if remote else None
+    if raw is None and not remote and (out / "manifest.json").exists():
         raw = (out / "manifest.json").read_bytes()
     if raw and not args.full:
         old = json.loads(raw)
@@ -597,14 +485,15 @@ def main():
         write_manifest()
         total = sum((out / u).stat().st_size for u in uploads if (out / u).exists())
         log(f"new files: {len(uploads)}, {total / 1e6:.1f} MB")
-        if not ftp:
+        if not remote:
             return
-        ftp.ensure()  # processing may have taken minutes; the host closes idle connections
+        remote.ensure()  # processing may have taken minutes; the host closes idle connections
         for i, rel in enumerate(uploads, 1):
-            ftp.put(out / rel, rel)
+            remote.put(out / rel, rel)
             if i % 20 == 0:
                 log(f"uploaded {i}/{len(uploads)}")
-        ftp.put(out / "manifest.json", "manifest.json")
+        remote.put(out / "manifest.json", "manifest.json")
+        verify_live("manifest.json", (out / "manifest.json").read_bytes())
         uploads.clear()
 
     # A new model run takes 5-35 minutes; the satellite picture must not wait for it.
@@ -635,18 +524,18 @@ def main():
 
     publish()
 
-    if ftp:
+    if remote:
         # remove expired satellite frames and old model runs
         keep_sat = {c["url"].split("/")[1] for f in sat_frames for c in f["chunks"] + f.get("hd", []) + f.get("w", [])}
         keep_small = {f["id"] for f in sat_frames if f.get("wk")}
-        for n in ftp.listdir("sat"):
+        for n in remote.listdir("sat"):
             if n.endswith(".webp") and n not in keep_sat and not (n[:10] in keep_small and n[10:12] == "_w"):
-                ftp.delete(f"sat/{n}")
+                remote.delete(f"sat/{n}")
         if model:
-            for n in ftp.listdir("model"):
+            for n in remote.listdir("model"):
                 if re.fullmatch(r"\d{10}", n) and n != model["run"]:
-                    ftp.rmtree(f"model/{n}")
-        ftp.close()
+                    remote.rmtree(f"model/{n}")
+        remote.close()
         log("upload done")
 
 

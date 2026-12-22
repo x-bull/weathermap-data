@@ -15,10 +15,10 @@ Output (`manifest.json` + Web-Mercator WebP overlays, lossless u/v wind grid) is
 pip install -r pipeline/requirements.txt
 cd pipeline
 python build.py --out ../out                 # build only
-python build.py --out ../out --upload        # build + FTP upload
+python build.py --out ../out --upload        # build + SFTP upload
 ```
 
-Upload settings come from the environment: `FTP_HOST`, `FTP_USER`, `FTP_PASS`, `FTP_DIR` (data root on the FTP account).
+Upload settings come from the environment: `SFTP_USER`, `SFTP_PASS` (see `pipeline/remote.py`). After each upload the job checks that the public site serves the new data and fails when it does not.
 On GitHub the first three are repository secrets used by [`.github/workflows/weather-data.yml`](.github/workflows/weather-data.yml).
 
 ## Electricity spot prices (`spot/`)

@@ -1,4 +1,4 @@
-# Hourly day-ahead electricity spot prices -> FTP (wedevplay.com/data/spot) for the Spot Price app.
+# Hourly day-ahead electricity spot prices -> SFTP (wedevplay.com/data/spot) for the Spot Price app.
 # Tomorrow's prices appear ~12:45-13:30 CET. Triggered hourly by server/cron/dispatch.php (GitHub schedule as backup).
 name: spot-data
 
@@ -27,8 +27,7 @@ jobs:
       - name: Build and upload
         env:
           ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}   # optional; without it only CC BY zones (SMARD)
-          FTP_HOST: ${{ secrets.FTP_HOST }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASS: ${{ secrets.FTP_PASS }}
-          FTP_DIR: "/"   # the FTP account is restricted to the data folder
+          SFTP_USER: ${{ secrets.SFTP_USER }}   # account limited to the data folder
+          SFTP_PASS: ${{ secrets.SFTP_PASS }}
+          SFTP_KEY: ${{ secrets.SFTP_KEY }}   # used instead of the password when set
         run: python spot.py --out ../out --upload

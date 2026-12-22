@@ -1,4 +1,4 @@
-# Hourly weather data build: NOAA GMGSI satellite + ECMWF open data -> overlay images -> FTP (wedevplay.com/data)
+# Hourly weather data build: NOAA GMGSI satellite + ECMWF open data -> overlay images -> SFTP (wedevplay.com/data)
 name: weather-data
 
 # Started at HH:00 by the WEDOS cron (server/cron/dispatch.php), which cannot run at any other minute.
@@ -23,10 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 110
     env:
-      FTP_HOST: ${{ secrets.FTP_HOST }}
-      FTP_USER: ${{ secrets.FTP_USER }}
-      FTP_PASS: ${{ secrets.FTP_PASS }}
-      FTP_DIR: "/"   # the FTP account is restricted to the data folder
+      SFTP_USER: ${{ secrets.SFTP_USER }}   # account limited to the data folder
+      SFTP_PASS: ${{ secrets.SFTP_PASS }}
+      SFTP_KEY: ${{ secrets.SFTP_KEY }}   # used instead of the password when set
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
