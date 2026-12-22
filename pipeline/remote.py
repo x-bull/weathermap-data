@@ -21,6 +21,8 @@ import paramiko
 HOST = "sftp.vedos.hosting"
 HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIJ2gP22QWdAvtCzhQKjUCZqq0PCFU/8gly82I4DxosoB"  # ssh-ed25519
 PUBLIC_URL = "https://wedevplay.com/data/"
+# seconds before each next attempt to connect: the host sometimes does not answer for a while
+CONNECT_WAITS = (10, 20, 30, 45)
 # an account limited to the data folder starts in it, any other one in its home
 DIRS = (".", "www/domains/wedevplay.com/data", "domains/wedevplay.com/data")
 
@@ -39,6 +41,25 @@ class Remote:
     def connect(self):
         """(Re)open the connection. The host drops idle connections (minutes of processing between uploads)."""
         self.close()
+        for wait in (*CONNECT_WAITS, None):
+            try:
+                self._open()
+                break
+            except (paramiko.BadHostKeyException, paramiko.AuthenticationException):
+                raise  # a foreign server or a wrong key: another attempt cannot help
+            except (OSError, EOFError, paramiko.SSHException) as e:
+                self.close()
+                if wait is None:
+                    raise
+                log(f"sftp connect failed ({type(e).__name__}: {e}), next attempt in {wait} s")
+                time.sleep(wait)
+        if self.base is None:
+            self.base = next((d for d in DIRS if self._exists(f"{d}/manifest.json")), None)
+            if self.base is None:
+                raise SystemExit("SFTP: the data folder (with manifest.json) was not found, set SFTP_DIR")
+            log("sftp data folder:", self.base, "(account limited to it)" if self.base == "." else "(account reaches more than the data!)")
+
+    def _open(self):
         host, port = os.environ.get("SFTP_HOST") or HOST, int(os.environ.get("SFTP_PORT") or 22)
         ssh = paramiko.SSHClient()
         name = host if port == 22 else f"[{host}]:{port}"
@@ -47,15 +68,11 @@ class Remote:
         login = {"password": os.environ.get("SFTP_PASS") or None}
         if os.environ.get("SFTP_KEY"):
             login = {"pkey": paramiko.Ed25519Key.from_private_key(io.StringIO(os.environ["SFTP_KEY"].strip() + "\n"))}
-        ssh.connect(host, port, os.environ["SFTP_USER"], look_for_keys=False, allow_agent=False, timeout=60, banner_timeout=60, auth_timeout=60, **login)
+        self.ssh = ssh  # closed by connect() when anything below fails
+        ssh.connect(host, port, os.environ["SFTP_USER"], look_for_keys=False, allow_agent=False, timeout=20, banner_timeout=30, auth_timeout=30, **login)
         ssh.get_transport().set_keepalive(30)
-        self.ssh, self.sftp = ssh, ssh.open_sftp()
+        self.sftp = ssh.open_sftp()
         self.sftp.get_channel().settimeout(120)
-        if self.base is None:
-            self.base = next((d for d in DIRS if self._exists(f"{d}/manifest.json")), None)
-            if self.base is None:
-                raise SystemExit("SFTP: the data folder (with manifest.json) was not found, set SFTP_DIR")
-            log("sftp data folder:", self.base, "(account limited to it)" if self.base == "." else "(account reaches more than the data!)")
 
     def _exists(self, path: str) -> bool:
         try:
@@ -146,6 +163,7 @@ class Remote:
     def close(self):
         if self.ssh:
             self.ssh.close()
+            self.ssh = None
 
 
 def verify_live(rel: str, body: bytes, tries: int = 6, wait: int = 10):
