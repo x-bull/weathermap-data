@@ -16,6 +16,8 @@ Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
   model/<run>/<step>_clouds.webp           forecast cloud cover (white + alpha)
   model/<run>/<step>_precip.webp           precipitation rate colour scale (rain blue-green, snow cyan-violet)
   model/<run>/<step>_snow.webp             snow depth on the ground (cm)
+  model/<run>/<step>_rate.webp             lossless values behind _precip (R=rate, G=snow share), 0.25 deg lat/lon
+  model/<run>/<step>_depth.webp            lossless values behind _snow (R=snow depth), 0.25 deg lat/lon
   model/<run>/<step>_temp.webp             2 m temperature colour scale
   model/<run>/<step>_wind.webp             lossless grid, 0.5 deg lat/lon (R=u, G=v, B=2 m temperature)
 
@@ -76,10 +78,10 @@ def http_get(url: str, timeout=120) -> bytes:
     raise RuntimeError("unreachable")
 
 
-def save_webp(img: Image.Image, path: Path, lossless=False, quality=80) -> int:
+def save_webp(img: Image.Image, path: Path, lossless=False, quality=80, method=6) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     if lossless:
-        img.save(path, "WEBP", lossless=True, quality=100, method=6)
+        img.save(path, "WEBP", lossless=True, quality=100, method=method)
     else:
         img.save(path, "WEBP", quality=quality, alpha_quality=quality, method=6)
     return path.stat().st_size
@@ -328,6 +330,17 @@ TEMP_STOPS = [  # deg C
 ]
 
 
+RATE_MAX = 40.0    # mm/h
+DEPTH_MAX = 250.0  # cm
+
+
+def encode_sqrt(values: np.ndarray, top: float, least: float) -> np.ndarray:
+    """0..top -> 0..255 on a square-root scale (fine steps for light rain); below `least` = 0."""
+    q = np.round(np.sqrt(np.clip(values, 0, top) / top) * 255)
+    q[values < least] = 0
+    return q.astype(np.uint8)
+
+
 def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
     f = model_read(grib)
     rid = run.strftime("%Y%m%d%H")
@@ -349,21 +362,31 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
                 sr = f.get(("sf", 3), f[("sf", 0)]) * 1000 / 3
             else:
                 sr = (f[("sf", s)] - f[("sf", prev)]) * 1000 / (s - prev)
-            snowy = np.clip(sr, 0, None) >= 0.5 * np.maximum(pr, 1e-6)
+            share = np.clip(sr / np.maximum(pr, 1e-6), 0, 1)
         else:
-            snowy = np.zeros_like(pr, dtype=bool)
+            share = np.zeros_like(pr)
+        snowy = share >= 0.5
+        # the values themselves: the app (from 1.0.6) colours them at the resolution of the screen, with sharp edges;
+        # the coloured pictures below stay for older versions
+        rate = np.zeros(pr.shape + (3,), np.uint8)
+        rate[..., 0] = encode_sqrt(pr, RATE_MAX, 0.03)
+        rate[..., 1] = np.where(rate[..., 0] > 0, np.round(share * 15) * 17, 0)  # 16 levels compress better
+        save_webp(Image.fromarray(rate, "RGB"), out / f"{base}_rate.webp", lossless=True, method=4)
         prm = to_mercator(pr)
         img = colorize(prm, PRECIP_STOPS)
         snow_m = to_mercator(snowy.astype(np.float32)) >= 0.5
         img[snow_m] = colorize(prm[snow_m], SNOWFALL_STOPS)
         save_webp(Image.fromarray(img, "RGBA"), out / f"{base}_precip.webp", quality=72)
 
-        snow_rel = None
+        snow_rel = depth_rel = None
         if ("sd", s) in f:
             rho = f.get(("rsn", s))
             rho = rho if rho is not None else 300.0
             rho = np.clip(rho, 50.0, 700.0)
             depth_cm = np.clip(f[("sd", s)], 0, None) * 1000.0 / rho * 100.0
+            depth_rel = f"{base}_depth.webp"
+            d = encode_sqrt(depth_cm, DEPTH_MAX, 0.5)
+            save_webp(Image.fromarray(np.stack([d, d, d], -1), "RGB"), out / depth_rel, lossless=True, method=4)
             snow_rel = f"{base}_snow.webp"
             save_webp(Image.fromarray(colorize(to_mercator(depth_cm), SNOWDEPTH_STOPS), "RGBA").resize((1024, 1024), Image.BILINEAR),
                       out / snow_rel, quality=70)
@@ -395,7 +418,8 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
             "precip": f"{base}_precip.webp",
             "temp": f"{base}_temp.webp",
             "wind": f"{base}_wind.webp",
-            **({"snow": snow_rel} if snow_rel else {}),
+            "rate": f"{base}_rate.webp",
+            **({"snow": snow_rel, "depth": depth_rel} if snow_rel else {}),
         })
     return frames
 
@@ -512,13 +536,15 @@ def main():
             run = model_download(latest, grib)
             frames = model_process(grib, run, out)
             for fr in frames:
-                uploads += [fr["clouds"], fr["precip"], fr["temp"], fr["wind"]] + ([fr["snow"]] if "snow" in fr else [])
+                uploads += [fr[k] for k in ("clouds", "precip", "temp", "wind", "rate", "snow", "depth") if k in fr]
             model = {
                 "run": run.strftime("%Y%m%d%H"),
                 "source": "ECMWF IFS 0.25°",
                 "bounds": [-180.125, -MERC_MAX_LAT, 179.875, MERC_MAX_LAT],
                 "wind_grid": {"w": 720, "h": 361, "lon0": -180.0, "lat0": 90.0, "step": 0.5, "min": -40, "max": 40,
                               "temp_min": -60, "temp_step": 0.5},
+                "rate_max": RATE_MAX,
+                "depth_max": DEPTH_MAX,
                 "frames": frames,
             }
 
