@@ -4,6 +4,7 @@ Sources (only data that may be redistributed commercially):
   * ENTSO-E Transparency Platform (all EU bidding zones) when ENTSOE_TOKEN is set,
   * otherwise Energy-Charts API (Fraunhofer ISE), but ONLY zones whose data is CC BY 4.0
     from Bundesnetzagentur | SMARD.de (checked per response - other zones are skipped).
+  * smard.de directly (same prices, same licence) when Energy-Charts does not answer.
   * ECB euro reference rates for local currencies.
 
 Output (--out dir):
@@ -68,6 +69,12 @@ ZONES = {
 # Zones Energy-Charts publishes as CC BY 4.0 (Bundesnetzagentur | SMARD.de), checked 2026-12-03.
 # Without an ENTSO-E token only these are requested (the licence is still verified per response).
 SMARD_CC_BY = {"CZ", "DE-LU", "AT", "PL", "HU", "SI", "NL", "BE", "FR", "CH", "IT-North", "DK1", "DK2", "SE4", "NO2"}
+
+# smard.de chart ids of the same series (day-ahead, 15 min), matched against the published files 2026-12-25.
+SMARD_IDS = {
+    "CZ": 261, "DE-LU": 4169, "AT": 4170, "PL": 257, "HU": 262, "SI": 260, "NL": 256, "BE": 4996, "FR": 254,
+    "CH": 259, "IT-North": 255, "DK1": 252, "DK2": 253, "SE4": 258, "NO2": 4997,
+}
 
 FX = ["CZK", "PLN", "HUF", "SEK", "DKK", "NOK", "CHF", "RON", "BGN"]
 
@@ -203,6 +210,39 @@ def from_energy_charts(zone, start, end):
     raise RuntimeError("energy-charts rate limit")
 
 
+def from_smard(zone, start, end):
+    """The original source of the CC BY zones. The site serves one file per week, keyed by its Monday (ms)."""
+    base = f"https://www.smard.de/app/chart_data/{SMARD_IDS[zone]}/DE/"
+
+    def get(name):
+        r = requests.get(base + name, headers={"User-Agent": UA}, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    weeks = sorted(get("index_quarterhour.json")["timestamps"])
+    lo, hi = start.timestamp(), end.timestamp()
+    pts = {}
+    for i, w in enumerate(weeks):
+        week_end = weeks[i + 1] / 1000 if i + 1 < len(weeks) else float("inf")
+        if w / 1000 >= hi or week_end <= lo:
+            continue
+        for t, p in get(f"{SMARD_IDS[zone]}_DE_quarterhour_{w}.json")["series"]:
+            if p is not None and lo <= t / 1000 < hi:
+                pts[t // 1000] = p
+    return sorted(pts.items())
+
+
+def previous_index():
+    """The index published last time, None when it cannot be read."""
+    try:
+        r = requests.get(f"{PUBLIC_URL}index.json", headers={"User-Agent": UA}, timeout=30)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        print(f"previous index: {e}", file=sys.stderr)
+        return None
+
+
 def fx_rates():
     r = requests.get("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml", headers={"User-Agent": UA}, timeout=30)
     r.raise_for_status()
@@ -227,16 +267,28 @@ def main():
     os.makedirs(outdir, exist_ok=True)
     files = {}
     index = []
+    failed = []
+    ec_errors = 0  # after two failures in a row Energy-Charts is skipped for the rest of the run
     zones = args.zones.split(",") if args.zones else [z for z in ZONES if token or z in SMARD_CC_BY]
     for zone in zones:
         try:
             if token:
                 pts, src = from_entsoe(ZONES[zone], token, hist_start, end), "ENTSO-E Transparency Platform"
             else:
-                pts, src = from_energy_charts(zone, hist_start, end), "Bundesnetzagentur | SMARD.de (CC BY 4.0) via Energy-Charts"
-                time.sleep(6)  # be polite, the API rate-limits bursts
+                pts, src = None, "Bundesnetzagentur | SMARD.de (CC BY 4.0) via Energy-Charts"
+                if ec_errors < 2:
+                    try:
+                        pts = from_energy_charts(zone, hist_start, end)
+                        ec_errors = 0
+                        time.sleep(6)  # be polite, the API rate-limits bursts
+                    except Exception as e:
+                        ec_errors += 1
+                        print(f"{zone}: energy-charts: {e}", file=sys.stderr)
+                if not pts and zone in SMARD_IDS:
+                    pts, src = from_smard(zone, hist_start, end), "Bundesnetzagentur | SMARD.de (CC BY 4.0)"
         except Exception as e:  # one zone must not break the others
             print(f"{zone}: {e}", file=sys.stderr)
+            failed.append(zone)
             continue
         if not pts:
             print(f"{zone}: no licensed data")
@@ -273,19 +325,26 @@ def main():
         )
         index.append({"id": zone, "updated": now, "until": t0 + 900 * len(prices)})
         print(f"{zone}: {len(prices)} quarters until {dt.datetime.fromtimestamp(t0 + 900 * len(prices), BERLIN)}")
+    if not index:
+        sys.exit("no zones")  # nothing new: keep what is published
     try:
         fx = fx_rates()
     except Exception as e:
         print(f"fx: {e}", file=sys.stderr)
         fx = {}
+    if failed or not fx:
+        # Zones (and rates) that failed now keep their published entry; their files are still on the server.
+        prev = previous_index()
+        if prev is None:
+            sys.exit("incomplete data and the published index cannot be read")
+        index += [z for z in prev.get("zones", []) if z["id"] in failed]
+        fx = fx or prev.get("fx", {})
     files["index.json"] = json.dumps({"updated": now, "fx": fx, "zones": index}, separators=(",", ":"))
     for name, body in files.items():
         with open(os.path.join(outdir, name), "w", encoding="utf-8") as f:
             f.write(body)
     if args.upload:
         upload(files)
-    if not index:
-        sys.exit("no zones")
 
 
 def upload(files):
