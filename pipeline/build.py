@@ -155,6 +155,8 @@ def sat_load(key: str):
         m[:, 1:] |= missing[:, :-1]; m[:, :-1] |= missing[:, 1:]
         missing = m
 
+    data = smooth_steps(data, missing, lat)
+
     # Brightness-temperature index 0..255, higher = colder. Thin/low cloud ~110-140,
     # deep convective tops > 210.
     # Local contrast: an overcast deck has small differences in cloud-top temperature; amplifying them
@@ -167,6 +169,32 @@ def sat_load(key: str):
     # Shading: low, warm cloud grey, high cold tops bright white (gives depth on a dark map).
     shade = 0.52 + 0.48 * np.clip((enh - 114.0) / (196.0 - 114.0), 0, 1) ** 0.9
     return (a * 250).astype(np.float32), (shade * 255).astype(np.float32), west, dlon, y_top, dy
+
+
+def smooth_steps(data: np.ndarray, missing: np.ndarray, lat: np.ndarray) -> np.ndarray:
+    """Round off the pixel stairs of the mosaic before the contrast is raised (which would only sharpen them).
+    Far from the equator the satellites see less detail than the grid has pixels, so the mosaic repeats them
+    (at 50 deg more than half of the rows equal the row above); near the equator the detail is real and stays."""
+    ok = (~missing).astype(np.float32)
+    x = np.where(missing, 0, data).astype(np.float32)
+
+    def blur(v, sy, sx):
+        for axis, sigma in ((0, sy), (1, sx)):
+            k = np.exp(-np.arange(-4, 5) ** 2 / (2 * sigma * sigma))
+            k = (k / k.sum()).astype(np.float32)
+            n = v.shape[axis]
+            pad = [(0, 0), (0, 0)]
+            pad[axis] = (4, 4)
+            p = np.pad(v, pad, mode="edge")
+            v = sum(w * (p[i:i + n] if axis == 0 else p[:, i:i + n]) for i, w in enumerate(k))
+        return v
+
+    def smooth(sy, sx):  # pixels without data do not count
+        return blur(x, sy, sx) / np.maximum(blur(ok, sy, sx), 1e-3)
+
+    far = np.clip((np.abs(lat) - 15.0) / 25.0, 0, 1).astype(np.float32)[:, None]
+    out = smooth(0.5, 0.5) * (1 - far) + smooth(1.1, 0.85) * far
+    return np.where(missing, data, out)
 
 
 def box_blur(img: np.ndarray, r: int) -> np.ndarray:
