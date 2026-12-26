@@ -7,13 +7,13 @@ Sources
   * Satellite clouds: NOAA GMGSI global geostationary IR mosaic (hourly, ~8 km,
     Mercator grid), public bucket noaa-gmgsi-pds.  NOAA open data, attribution.
   * Forecast: ECMWF IFS open data 0.25 deg (CC BY 4.0): 10u/10v wind, 2t temperature,
-    tp precipitation, tcc total cloud cover.
+    tp precipitation, ttr outgoing thermal radiation (clouds as a satellite would see them).
 
 Output layout (relative to the data root, e.g. https://wedevplay.com/data/)
   manifest.json
   sat/<YYYYMMDDHH>_<col><row>.webp         white clouds with alpha, Mercator chunks
                                            (sd 2x1, hd 4x2 for the newest frame, w 8x4 small pieces for widgets)
-  model/<run>/<step>_clouds.webp           forecast cloud cover (white + alpha)
+  model/<run>/<step>_clouds.webp           forecast clouds in the look of the satellite pictures (grey/white + alpha)
   model/<run>/<step>_precip.webp           precipitation rate colour scale (rain blue-green, snow cyan-violet)
   model/<run>/<step>_snow.webp             snow depth on the ground (cm)
   model/<run>/<step>_rate.webp             lossless values behind _precip (R=rate, G=snow share), 0.25 deg lat/lon
@@ -157,18 +157,24 @@ def sat_load(key: str):
 
     data = smooth_steps(data, missing, lat)
 
-    # Brightness-temperature index 0..255, higher = colder. Thin/low cloud ~110-140,
-    # deep convective tops > 210.
-    # Local contrast: an overcast deck has small differences in cloud-top temperature; amplifying them
-    # against a ~25 px neighbourhood shows waves, edges and thicker parts instead of a flat white veil.
     filled = np.where(missing, 0, data)
-    enh = data + 1.8 * (data - box_blur(filled, 12))
-    # threshold only slightly below clear cold ground, steeper curve so thin cloud shows clearly
-    a = np.clip((enh - 104.0) / (198.0 - 104.0), 0, 1) ** 0.7
+    a, shade = cloud_look(data, box_blur(filled, 12))
     a[missing] = 0
-    # Shading: low, warm cloud grey, high cold tops bright white (gives depth on a dark map).
-    shade = 0.52 + 0.48 * np.clip((enh - 114.0) / (196.0 - 114.0), 0, 1) ** 0.9
     return (a * 250).astype(np.float32), (shade * 255).astype(np.float32), west, dlon, y_top, dy
+
+
+def cloud_look(index: np.ndarray, around: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Opacity and shade (0..1) of clouds, the same for satellite pictures and the forecast.
+    index = brightness-temperature index 0..255, higher = colder. Thin/low cloud ~110-140,
+    deep convective tops > 210. around = its mean over the neighbourhood (~0.9 deg)."""
+    # Local contrast: an overcast deck has small differences in cloud-top temperature; amplifying them
+    # against the neighbourhood shows waves, edges and thicker parts instead of a flat white veil.
+    enh = index + 1.8 * (index - around)
+    # threshold only slightly below clear cold ground, steep curve so low cloud (almost as warm as the ground) shows
+    a = np.clip((enh - 104.0) / (198.0 - 104.0), 0, 1) ** 0.45
+    # Shading: low, warm cloud grey, high cold tops bright white (gives depth on a dark map).
+    shade = 0.66 + 0.34 * np.clip((enh - 114.0) / (196.0 - 114.0), 0, 1) ** 0.9
+    return a, shade
 
 
 def smooth_steps(data: np.ndarray, missing: np.ndarray, lat: np.ndarray) -> np.ndarray:
@@ -290,7 +296,7 @@ def model_latest() -> dt.datetime:
 def model_download(run: dt.datetime, target: Path) -> dt.datetime:
     return from_any_source("model download", lambda c: c.retrieve(
         date=run.strftime("%Y%m%d"), time=run.hour, type="fc", step=MODEL_STEPS,
-        param=["10u", "10v", "2t", "tp", "tcc", "sf", "sd", "rsn"], target=str(target)).datetime)
+        param=["10u", "10v", "2t", "tp", "ttr", "sf", "sd", "rsn"], target=str(target)).datetime)
 
 
 def model_read(path: Path) -> dict[tuple[str, int], np.ndarray]:
@@ -369,6 +375,24 @@ def encode_sqrt(values: np.ndarray, top: float, least: float) -> np.ndarray:
     return q.astype(np.uint8)
 
 
+# Temperature of the outgoing radiation (deg C) -> index of the satellite mosaic. Values with the same rank in the
+# forecast and in the GMGSI picture of the same time (2026-12-26 13 UTC, whole world up to 62 deg).
+OLR_INDEX = [(-75, 235), (-65, 220), (-60, 213), (-55, 206), (-50, 200), (-45, 193), (-40, 184), (-35, 175), (-30, 159),
+             (-25, 140), (-20, 120), (-15, 102), (-10, 84), (-5, 69), (0, 37), (10, 5)]
+
+
+def forecast_clouds(olr: np.ndarray) -> Image.Image:
+    """Clouds of the forecast from its outgoing thermal radiation (W/m2), which is what the satellites measure:
+    the forecast then continues the satellite pictures in the same look (cloud cover alone is a flat white area)."""
+    temp = (np.clip(olr, 50, 400) / 5.67e-8) ** 0.25 - 273.15
+    index = to_mercator(np.interp(temp, [t for t, _ in OLR_INDEX], [i for _, i in OLR_INDEX])).astype(np.float32)
+    a, shade = cloud_look(index, box_blur(index, 3))
+    rgba = np.empty(a.shape + (4,), np.uint8)
+    rgba[..., :3] = (shade * 255)[..., None]
+    rgba[..., 3] = a * 250
+    return Image.fromarray(rgba, "RGBA")
+
+
 def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
     f = model_read(grib)
     rid = run.strftime("%Y%m%d%H")
@@ -423,11 +447,12 @@ def model_process(grib: Path, run: dt.datetime, out: Path) -> list[dict]:
         save_webp(Image.fromarray(colorize(t, TEMP_STOPS)[..., :3], "RGB").resize((720, 720), Image.BILINEAR),
                   out / f"{base}_temp.webp", quality=75)
 
-        cc = np.clip(to_mercator(f[("tcc", s)]), 0, 1)
-        rgba = np.empty(cc.shape + (4,), np.uint8)
-        rgba[..., :3] = 255
-        rgba[..., 3] = (np.clip((cc - 0.08) / 0.92, 0, 1) ** 1.0 * 235).astype(np.uint8)
-        save_webp(Image.fromarray(rgba, "RGBA").resize((1024, 1024), Image.BILINEAR), out / f"{base}_clouds.webp", quality=62)
+        # radiation over the same 3 h as the precipitation
+        if s == 0:
+            olr = -f[("ttr", 3)] / 10800
+        else:
+            olr = -(f[("ttr", s)] - (f[("ttr", prev)] if prev else 0)) / ((s - prev) * 3600)
+        save_webp(forecast_clouds(olr), out / f"{base}_clouds.webp", quality=70)
 
         u = f[("10u", s)][::2, ::2]
         v = f[("10v", s)][::2, ::2]
